@@ -1,18 +1,12 @@
-import os
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from pydantic import BaseModel
 import pypdf
-import google.generativeai as genai
-import json
+import re
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 
-app = FastAPI(title="AI-Powered ATS Resume Screener API")
+app = FastAPI(title="Local High-Performance ATS Resume Screener API")
 
-# Configure Google Gemini API
-# Get your free API key from Google AI Studio (https://aistudio.google.com/)
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-genai.configure(api_key=GEMINI_API_KEY)
-
-# Define the expected JSON output format using Pydantic
 class ScreeningResult(BaseModel):
     match_percentage: int
     matched_keywords: list[str]
@@ -21,7 +15,6 @@ class ScreeningResult(BaseModel):
     recommendation: str
 
 def extract_text_from_pdf(file: UploadFile) -> str:
-    """Helper function to read and extract text from an uploaded PDF file."""
     try:
         reader = pypdf.PdfReader(file.file)
         text = ""
@@ -36,58 +29,62 @@ async def screen_resume(
     job_description: str = Form(...),
     resume_file: UploadFile = File(...)
 ):
-    # 1. Ensure the uploaded file is a PDF
     if not resume_file.filename.endswith('.pdf'):
-        raise HTTPException(status_code=400, detail="Only PDF resume files are accepted.")
+        raise HTTPException(status_code=400, detail="Only PDF files are accepted.")
 
-    # 2. Extract text from the resume
     resume_text = extract_text_from_pdf(resume_file)
     if not resume_text.strip():
-        raise HTTPException(status_code=400, detail="The uploaded PDF appears to be empty or unreadable.")
+        raise HTTPException(status_code=400, detail="PDF is empty or unreadable.")
 
-    # 3. Construct a strict structured prompt for Gemini
-    prompt = f"""
-    You are an expert FAANG Applicant Tracking System (ATS) optimization engine. 
-    Analyze the following Candidate Resume against the target Job Description.
-    
-    Job Description:
-    \"\"\"{job_description}\"\"\"
-    
-    Candidate Resume Text:
-    \"\"\"{resume_text}\"\"\"
-    
-    Provide your evaluation strictly as a valid JSON object matching this exact schema:
-    {{
-        "match_percentage": <int between 0 and 100>,
-        "matched_keywords": [<list of core tech stack keywords found in both>],
-        "missing_keywords": [<list of important tech stack keywords or requirements mentioned in the JD but missing from the resume>],
-        "summary_evaluation": "<A concise 3-sentence summary analyzing the candidate's core strengths and technical gaps>",
-        "recommendation": "<Either 'Shortlist for Interview', 'Hold for Secondary Review', or 'Reject'>"
-    }}
-    Do not add markdown formatting, backticks, or text outside of the JSON block. Return pure raw JSON string.
-    """
+    # 1. Compute Mathematical Match Percentage using Vectorization (Cosine Similarity)
+    vectorizer = TfidfVectorizer(stop_words='english')
+    tfidf_matrix = vectorizer.fit_transform([job_description, resume_text])
+    similarity = cosine_similarity(tfidf_matrix[0:1], tfidf_matrix[1:2])[0][0]
+    match_percentage = int(similarity * 100)
 
-    try:
-        # 4. Invoke the Gemini Model (gemini-1.5-flash is extremely fast and efficient for text tasks)
-        model = genai.GenerativeModel("gemini-1.5-flash")
-        response = model.generate_content(prompt)
+    # 2. Extract Common Industry Keywords
+    # Define a standard dictionary of core backend engineering keywords to scan for
+    tech_keywords = [
+        "python", "java", "sql", "fastapi", "spring boot", "rest api", "microservices",
+        "docker", "kubernetes", "aws", "azure", "git", "linux", "multithreading", 
+        "databases", "ci/cd", "mongodb", "postgresql", "redis", "pandas", "numpy"
+    ]
+    
+    matched = []
+    missing = []
+    
+    jd_lower = job_description.lower()
+    resume_lower = resume_text.lower()
+    
+    for kw in tech_keywords:
+        in_jd = re.search(r'\b' + re.escape(kw) + r'\b', jd_lower)
+        in_resume = re.search(r'\b' + re.escape(kw) + r'\b', resume_lower)
         
-        # 5. Clean and parse the JSON string response
-        response_text = response.text.strip()
-        # strip markdown code blocks if the model ignored instructions and added them
-        if response_text.startswith("```json"):
-            response_text = response_text.replace("```json", "").replace("```", "").strip()
-        elif response_text.startswith("```"):
-            response_text = response_text.replace("```", "").strip()
+        if in_jd and in_resume:
+            matched.append(kw.upper())
+        elif in_jd and not in_resume:
+            missing.append(kw.upper())
 
-        result_data = json.loads(response_text)
-        return result_data
+    # 3. Generate Structured Recommendation based on Matrix Score
+    if match_percentage >= 50:
+        rec = "Shortlist for Interview"
+        summary = f"The candidate profile shows a strong mathematical alignment of {match_percentage}% with the job description architecture."
+    elif match_percentage >= 30:
+        rec = "Hold for Secondary Review"
+        summary = "The profile meets core linguistic markers but lacks certain contextual technical frameworks required for the role."
+    else:
+        rec = "Reject"
+        summary = "Significant discrepancy detected between target operational keywords and the submitted document schema."
 
-    except json.JSONDecodeError:
-        raise HTTPException(status_code=500, detail="AI returned invalid formatting. Please try again.")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Internal Server Error during AI inference: {str(e)}")
+    return {
+        "match_percentage": match_percentage,
+        "matched_keywords": matched,
+        "missing_keywords": missing,
+        "summary_evaluation": summary,
+        "recommendation": rec
+    }
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main.py:app", host="127.0.0.1", port=8000, reload=True)
+    uvicorn.run("main:app", host="127.0.0.1", port=8080, reload=True)
+
